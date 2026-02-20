@@ -1,150 +1,144 @@
+"""Streamlit application for analyzing civil engineering structures with Gemini Vision."""
+
+from __future__ import annotations
+
+import io
 import os
-import numpy as np
-# No longer directly using cv2 unless specific cv2 ops are needed outside of Keras/PIL loading.
-# If you explicitly need cv2 for other reasons in the app, keep it.
-# import cv2
+from typing import Optional
 
-from flask import Flask, request, render_template, redirect, url_for
-import tensorflow as tf # Keep this as tf for load_model and other tf utilities
+import google.generativeai as genai
+import streamlit as st
+from dotenv import load_dotenv
+from PIL import Image, UnidentifiedImageError
 
-# Specific preprocessing function from MobileNetV2, as used in training
-from tensorflow.keras.applications.mobilenet_v2 import preprocess_input
-# For image loading and conversion to array
-from tensorflow.keras.preprocessing import image
+# Load environment variables from .env file.
+load_dotenv()
 
-# PIL.Image is implicitly used by keras.preprocessing.image, so explicit import is often not needed
-# If you perform direct PIL operations, keep it.
-# from PIL import Image
+SYSTEM_PROMPT = """You are a senior civil structural engineer and construction analyst.
 
-app = Flask(__name__)
-UPLOAD_FOLDER = 'static'  # Define a folder to temporarily store uploaded images
-app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
+Analyze the provided image of a civil engineering structure.
 
-# Ensure the upload folder exists
-if not os.path.exists(app.config['UPLOAD_FOLDER']):
-    os.makedirs(app.config['UPLOAD_FOLDER'])
+Provide a structured engineering report with the following sections:
 
-# Define the path to your trained model
-# IMPORTANT: Based on your file explorer screenshot, your model is 'trained_model.h5'
-# directly in C:\HematoVision
-MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "trained_model.h5")
+1. Structure Type:
+2. Structural Components Identified:
+3. Materials Used:
+4. Construction Methods Observed:
+5. Estimated Dimensions (if visible):
+6. Load Bearing Elements:
+7. Current Construction Stage:
+8. Engineering Observations:
+9. Potential Structural Risks:
+10. Recommendations:
 
-# --- DEBUG PRINT STATEMENTS ---
-print(f"DEBUG: Current working directory for app.py: {os.getcwd()}")
-print(f"DEBUG: Attempting to load model from: {MODEL_PATH}")
-
-model = None # Initialize model to None
-try:
-    # Use tf.keras.models.load_model which is the standard way to load models in TensorFlow 2.x
-    model = tf.keras.models.load_model(MODEL_PATH)
-    print(f"✅ Model loaded successfully from: {MODEL_PATH}")
-except Exception as e:
-    print(f"❌ ERROR: Failed to load model from {MODEL_PATH}: {e}")
-    print("Please ensure the model path is correct and the file exists. Check filename 'trained_model.h5'")
-    # model remains None if loading fails, and the app will handle this in the routes.
-
-# Labels must match the order during training (e.g., from ImageDataGenerator.class_indices)
-CLASS_LABELS = ['eosinophil', 'lymphocyte', 'monocyte', 'neutrophil'] # Renamed for clarity to CLASS_LABELS
+Be precise, technical, and objective.
+Do not hallucinate unknown data.
+If unsure, state assumptions clearly."""
 
 
-@app.route("/", methods=["GET", "POST"])
-def upload_file():
-    if request.method == "POST":
-        # Check if a file was uploaded as part of the request
-        if "file" not in request.files:
-            return render_template("home.html", message="Error: No file part in the request.")
+def get_model() -> genai.GenerativeModel:
+    """Create and return a configured Gemini model instance."""
+    api_key = os.getenv("GOOGLE_API_KEY")
+    if not api_key:
+        raise RuntimeError(
+            "GOOGLE_API_KEY is missing. Add it to your .env file before running the app."
+        )
 
-        file = request.files["file"]
-
-        # Check if a file was selected by the user (filename is not empty)
-        if file.filename == "":
-            return render_template("home.html", message="Error: No image file selected.")
-
-        # Proceed only if a file is present and the model was loaded successfully at startup
-        if file and model:
-            # Create the 'static' directory if it doesn't exist.
-            # os.makedirs(..., exist_ok=True) is used for robustness to prevent errors
-            # if the directory already exists.
-            static_folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), UPLOAD_FOLDER)
-            os.makedirs(static_folder, exist_ok=True) 
-
-            # Define a safe path to save the uploaded image.
-            # Using original filename, but in a production app, you might use a unique ID
-            # (e.g., uuid.uuid4()) to prevent overwriting files with the same name.
-            img_filename = file.filename
-            img_path = os.path.join(static_folder, img_filename)
-            file.save(img_path) # Save the uploaded file to the static directory
-
-            try:
-                # Load and preprocess the image for prediction.
-                # image.load_img handles resizing and ensures RGB format.
-                img = image.load_img(img_path, target_size=(224, 224)) # Target size for MobileNetV2
-                img_array = image.img_to_array(img) # Convert the PIL image to a NumPy array (H, W, C)
-                img_array = np.expand_dims(img_array, axis=0) # Add batch dimension (1, H, W, C)
-                
-                # Apply the SAME preprocessing function used during MobileNetV2 model training.
-                # This normalizes pixel values from [0, 255] to [-1, 1].
-                img_array = preprocess_input(img_array)
-
-                # Make prediction using the loaded model
-                predictions = model.predict(img_array)
-                # For a classification model with softmax output, argmax gives the index
-                # of the class with the highest predicted probability.
-                predicted_class_idx = np.argmax(predictions[0]) # predictions[0] because it's a batch of 1 image
-                predicted_class_label = CLASS_LABELS[predicted_class_idx]
-                
-                # Calculate the confidence score for the predicted class
-                confidence_score = predictions[0][predicted_class_idx] * 100 # Convert to percentage
-
-                # Construct the URL for the uploaded image in the static folder,
-                # so it can be displayed in the HTML.
-                img_display_url = url_for('static', filename=img_filename)
-
-                # Render the result.html template, passing the prediction details and image URL.
-                return render_template("result.html", 
-                                       class_label=predicted_class_label, 
-                                       confidence=f"{confidence_score:.2f}%", # Format confidence to 2 decimal places
-                                       img_path=img_display_url)
-
-            except Exception as e:
-                # This 'except' block catches any errors that occur during the try block,
-                # such as issues with image processing or prediction.
-                
-                # Clean up the temporarily uploaded file if an error occurred after saving it.
-                if os.path.exists(img_path):
-                    os.remove(img_path)
-                
-                # Provide a user-friendly error message to the home.html page.
-                # We avoid passing the raw exception 'e' directly as it might contain
-                # technical details that are confusing or reveal internal state.
-                user_message = f"An error occurred while processing your image. Please ensure it's a valid image (JPEG/PNG) and try again. ({e})"
-                
-                # You can add more specific error messages if needed, e.g., checking type of 'e'.
-                if "invalid image" in str(e).lower() or "cannot identify image file" in str(e).lower():
-                    user_message = "The uploaded file is not a valid image or is corrupted. Please upload a JPEG or PNG image."
-
-                return render_template("home.html", message=user_message)
-        else:
-            # This handles cases where the model failed to load at app startup,
-            # preventing prediction attempts.
-            return render_template("home.html", message="Error: The AI model could not be loaded. Please check server configuration.")
-
-    # For GET requests (initial page load), render the home.html template with the upload form.
-    return render_template("home.html")
+    genai.configure(api_key=api_key)
+    return genai.GenerativeModel("gemini-1.5-pro")
 
 
-# Route to serve the converted README/Project Overview page.
-# This page provides comprehensive documentation for the project.
-@app.route('/project-overview')
-def project_overview():
-    # Renders the HTML file generated from the README.md by convert_readme.py.
-    # Make sure 'README_interactive_overview.html' exists in your templates folder.
-    return render_template('README_interactive_overview.html')
+def analyze_structure(image: Image.Image, user_prompt: str) -> str:
+    """Analyze an uploaded civil engineering image with Gemini and return markdown text."""
+    model = get_model()
+
+    # Ensure compatibility with Gemini image processing.
+    if image.mode != "RGB":
+        image = image.convert("RGB")
+
+    prompt = (
+        f"{SYSTEM_PROMPT}\n\n"
+        f"User request/context: {user_prompt.strip()}\n\n"
+        "Respond using markdown headings and bullet points under each section."
+    )
+
+    response = model.generate_content([prompt, image])
+    if not response or not getattr(response, "text", None):
+        raise RuntimeError("Gemini returned an empty response. Please try again.")
+
+    return response.text.strip()
 
 
-if __name__ == '__main__':
-    # Run the Flask application.
-    # debug=True: Enables debugging mode (auto-reloads on code changes, provides debugger).
-    # host='0.0.0.0': Makes the server accessible from other devices on the local network.
-    # port=5000: Specifies the port number the server will listen on.
-    app.run(debug=True, host='0.0.0.0', port=5000)
+def load_uploaded_image(uploaded_file) -> Optional[Image.Image]:
+    """Safely parse uploaded file into a PIL Image."""
+    if uploaded_file is None:
+        return None
+
+    try:
+        image_bytes = uploaded_file.read()
+        return Image.open(io.BytesIO(image_bytes))
+    except UnidentifiedImageError as exc:
+        raise ValueError("The uploaded file is not a valid image.") from exc
+
+
+def main() -> None:
+    """Render Streamlit UI and handle interactions."""
+    st.set_page_config(
+        page_title="Civil Engineering Insight Studio",
+        page_icon="🏗️",
+        layout="wide",
+    )
+
+    st.title("Civil Engineering Insight Studio")
+    st.caption("Upload an image of a building, bridge, or construction site for engineering analysis.")
+
+    uploaded_file = st.file_uploader(
+        "Upload structure image",
+        type=["jpg", "jpeg", "png", "webp"],
+        help="Supported formats: JPG, JPEG, PNG, WEBP",
+    )
+
+    user_prompt = st.text_input(
+        "What should the analysis focus on?",
+        placeholder="e.g., Evaluate structural risks and likely load-bearing elements.",
+    )
+
+    if uploaded_file is not None:
+        try:
+            preview_image = load_uploaded_image(uploaded_file)
+            st.image(preview_image, caption="Uploaded image preview", use_container_width=True)
+            # Reset cursor after reading for later operations.
+            uploaded_file.seek(0)
+        except ValueError as err:
+            st.error(str(err))
+            return
+
+    if st.button("Analyze", type="primary"):
+        if uploaded_file is None:
+            st.warning("Please upload an image before starting analysis.")
+            return
+
+        if not user_prompt or not user_prompt.strip():
+            st.warning("Please provide a request or context for the engineering analysis.")
+            return
+
+        try:
+            image = load_uploaded_image(uploaded_file)
+            if image is None:
+                st.warning("Please upload a valid image.")
+                return
+
+            with st.spinner("Generating structured engineering report..."):
+                report = analyze_structure(image=image, user_prompt=user_prompt)
+
+            st.success("Analysis complete.")
+            st.markdown("## Structured Engineering Report")
+            st.markdown(report)
+        except ValueError as err:
+            st.error(f"Input error: {err}")
+        except Exception as err:  # Handles API/network/auth errors from Gemini SDK.
+            st.error(f"Analysis failed: {err}")
+
+
+if __name__ == "__main__":
+    main()
